@@ -6,6 +6,8 @@ import { ImapFlow } from "imapflow";
 import nodemailer from "nodemailer";
 import MailComposer from "nodemailer/lib/mail-composer/index.js";
 import { simpleParser } from "mailparser";
+import { createHash } from "node:crypto";
+import { LinkStore, safeFilename } from "./links.js";
 
 // ── Config ───────────────────────────────────────────────────────────────────
 const IMAP_HOST = process.env.IMAP_HOST || "imap.hostinger.com";
@@ -108,6 +110,14 @@ async function withImap<T>(fn: (client: ImapFlow) => Promise<T>): Promise<T> {
 
 const ATTACHMENT_MAX_BYTES = parseInt(process.env.ATTACHMENT_MAX_BYTES || String(8 * 1024 * 1024), 10);
 const SEND_ATTACHMENTS_MAX_BYTES = parseInt(process.env.SEND_ATTACHMENTS_MAX_BYTES || String(15 * 1024 * 1024), 10);
+
+// Temporary download links (email_get_attachment_link → GET /dl/<token>)
+const LINK_TTL_MS = parseInt(process.env.LINK_TTL_MS || String(10 * 60 * 1000), 10);
+const LINK_FILE_MAX_BYTES = parseInt(process.env.LINK_FILE_MAX_BYTES || String(25 * 1024 * 1024), 10);
+const LINK_TOTAL_MAX_BYTES = parseInt(process.env.LINK_TOTAL_MAX_BYTES || String(100 * 1024 * 1024), 10);
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL
+  || (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : "")).replace(/\/+$/, "");
+const linkStore = new LinkStore(LINK_TTL_MS, LINK_TOTAL_MAX_BYTES);
 
 // Outgoing attachments: { filename, contentType?, contentBase64? | url? }
 const attachmentInputSchema = z.object({
@@ -304,7 +314,7 @@ function createServer(): McpServer {
             contentType: a.contentType,
             size: a.size,
             contentId: a.contentId,
-            hint: "use email_get_attachment with this index (or filename) to download the content",
+            hint: "use email_get_attachment_link to save it to disk",
           })),
           headers: {
             messageId: parsed.messageId,
@@ -319,10 +329,68 @@ function createServer(): McpServer {
     return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
   });
 
+  // ── GET ATTACHMENT LINK ──────────────────────────────────────────────────────
+  server.registerTool("email_get_attachment_link", {
+    title: "Attachment Download Link",
+    description: "Preferred way to save attachments: returns temporary download links instead of the content. Pass index for one attachment, or omit it for all the attachments of the email. Then download each link to disk, e.g. curl -fsS -o '<folder>/<filename>' '<url>', and check size or sha256. Each link works for one complete download and expires after a few minutes. Links give access to the file without a login: do not share them. Max 25 MB per attachment.",
+    inputSchema: {
+      messageId: z.string().describe("Email UID returned by email_list_messages"),
+      folder: z.string().optional().default("inbox").describe("Folder where the message lives"),
+      index: z.number().int().min(0).optional().describe("Attachment index as returned by email_get_message (0-based). Omit for all."),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false }
+  }, async ({ messageId, folder, index }) => {
+    const reply = (data: unknown, isError = false) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }], isError });
+    if (!PUBLIC_BASE_URL) return reply({ error: "PUBLIC_BASE_URL is not configured on the server" }, true);
+    const raw = await withImap(async (client) => {
+      const mailbox = await resolveFolder(client, folder ?? "inbox");
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+        const d = await client.download(messageId, undefined, { uid: true });
+        if (!d || !d.content) return null;
+        const chunks: Buffer[] = [];
+        for await (const c of d.content) chunks.push(c as Buffer);
+        return Buffer.concat(chunks);
+      } finally {
+        lock.release();
+      }
+    });
+    if (!raw) return reply({ error: "Message not found" }, true);
+    const all: any[] = (await simpleParser(raw)).attachments || [];
+    if (all.length === 0) return reply({ error: "This message has no attachments" }, true);
+    if (index !== undefined && !all[index]) {
+      return reply({ error: "Attachment not found", available: all.map((a, i) => ({ index: i, filename: a.filename, size: a.size })) }, true);
+    }
+    const wanted = all.map((att, i) => ({ att, i })).filter(({ i }) => index === undefined || i === index);
+    const skipped = wanted.filter(({ att }) => att.content.length > LINK_FILE_MAX_BYTES)
+      .map(({ att, i }) => ({ index: i, filename: att.filename, size: att.content.length, error: `Too large (max ${LINK_FILE_MAX_BYTES} bytes)` }));
+    const used = new Set<string>();
+    const files = wanted.filter(({ att }) => att.content.length <= LINK_FILE_MAX_BYTES).map(({ att, i }) => {
+      let filename = safeFilename(att.filename, i);
+      if (used.has(filename.toLowerCase())) filename = `${i}-${filename}`;
+      used.add(filename.toLowerCase());
+      return { index: i, filename, contentType: att.contentType as string, content: att.content as Buffer };
+    });
+    const links = linkStore.addAll(files.map(({ filename, content }) => ({ filename, content })));
+    return reply({
+      messageId,
+      expiresAt: links.length ? new Date(links[0].expiresAt).toISOString() : null,
+      attachments: files.map((f, n) => ({
+        index: f.index,
+        filename: f.filename,
+        contentType: f.contentType,
+        size: f.content.length,
+        sha256: createHash("sha256").update(f.content).digest("hex"),
+        url: `${PUBLIC_BASE_URL}/dl/${links[n].token}`,
+      })),
+      ...(skipped.length ? { skipped } : {}),
+    }, files.length === 0);
+  });
+
   // ── GET ATTACHMENT ───────────────────────────────────────────────────────────
   server.registerTool("email_get_attachment", {
     title: "Download Attachment",
-    description: "Download one attachment of an email (by index from email_get_message, or by filename). Returns filename, contentType, size and the file content as base64. Max 8 MB per attachment.",
+    description: "Download one attachment of an email (by index from email_get_message, or by filename). Returns filename, contentType, size and the file content as base64, which fills the conversation: to save a file or for anything over a few KB use email_get_attachment_link instead. Max 8 MB per attachment.",
     inputSchema: {
       messageId: z.string().describe("Email UID returned by email_list_messages"),
       folder: z.string().optional().default("inbox").describe("Folder where the message lives"),
@@ -589,6 +657,23 @@ function createServer(): McpServer {
 const app = express();
 app.use(express.json({ limit: "25mb" }));
 
+// Temporary attachment download. No bearer here: the random 256-bit token is the
+// credential. Always served as a plain download, never rendered by a browser.
+app.get("/dl/:token", (req: Request, res: Response) => {
+  const token = req.params.token;
+  const file = linkStore.get(token);
+  res.set({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Robots-Tag": "noindex" });
+  if (!file) { res.status(404).json({ error: "Link expired or already used" }); return; }
+  res.set({
+    "Content-Type": "application/octet-stream",
+    "Content-Disposition": `attachment; filename="${file.filename}"`,
+    "Content-Length": String(file.content.length),
+  });
+  if (req.method === "HEAD") { res.end(); return; }
+  res.on("finish", () => linkStore.remove(token));
+  res.end(file.content);
+});
+
 app.use((req: Request, res: Response, next) => {
   if (req.path === "/health") return next();
   if (API_SECRET) {
@@ -602,7 +687,7 @@ app.use((req: Request, res: Response, next) => {
 });
 
 app.get("/health", (_req: Request, res: Response) => {
-  res.json({ status: "ok", service: "email-hostinger-mcp-server", version: "1.1.0", mailbox: EMAIL_USER });
+  res.json({ status: "ok", service: "email-hostinger-mcp-server", version: "1.2.0", mailbox: EMAIL_USER });
 });
 
 // Diagnostic endpoint (bearer-protected): egress IP, DNS, raw TCP/TLS probe to IMAP/SMTP hosts.
@@ -710,5 +795,5 @@ process.on("unhandledRejection", (reason) => {
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`Email Hostinger MCP server v1.1.0 running on port ${PORT} (mailbox: ${EMAIL_USER})`);
+  console.log(`Email Hostinger MCP server v1.2.0 running on port ${PORT} (mailbox: ${EMAIL_USER})`);
 });
